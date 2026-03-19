@@ -1,0 +1,975 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Reef Fuse - Free HTML5 Game</title>
+  <meta name="description" content="Play Reef Fuse - Tap coral orbs to clear connected groups as the rising tide relentlessly climbs.">
+  <meta property="og:title" content="Reef Fuse - Free HTML5 Game">
+  <meta property="og:description" content="Tap coral orbs to clear connected groups as the rising tide relentlessly climbs. How long can you hold back the ocean?">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://balinti.github.io/reef-fuse/preview.png">
+  <meta property="og:url" content="https://balinti.github.io/reef-fuse/">
+  <meta name="theme-color" content="#0A0E2A">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Reef Fuse - Free HTML5 Game">
+  <meta name="twitter:description" content="Tap coral orbs to clear connected groups as the rising tide relentlessly climbs.">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #050810;
+      display: flex; align-items: center; justify-content: center;
+      font-family: 'Segoe UI', Arial, sans-serif;
+      overflow: hidden;
+      touch-action: none;
+    }
+    #wrap {
+      position: relative;
+      width: 100%;
+      max-width: 420px;
+      height: 100vh;
+      max-height: 750px;
+      display: flex; align-items: center; justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c"></canvas>
+</div>
+<script>
+(function(){
+  // ─── CONFIG ───────────────────────────────────────────────────────────────
+  const COLS = 5, ROWS = 8;
+  const COLORS = ['#FF4E6A','#00D4CC','#FFD700','#B44FFF'];
+  const COLOR_NAMES = ['red','teal','gold','violet'];
+  const COLOR_GLOW = ['rgba(255,78,106,0.45)','rgba(0,212,204,0.45)','rgba(255,215,0,0.45)','rgba(180,79,255,0.45)'];
+  const BG_TOP = '#0A0E2A', BG_BOT = '#1A1040';
+
+  // ─── CANVAS SETUP ─────────────────────────────────────────────────────────
+  const wrap = document.getElementById('wrap');
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  let W, H, DPR, CELL, GRID_X, GRID_Y, GRID_W, GRID_H, ORB_R;
+
+  function resize(){
+    const wr = wrap.getBoundingClientRect();
+    W = wr.width; H = wr.height;
+    DPR = window.devicePixelRatio || 1;
+    canvas.width = W * DPR; canvas.height = H * DPR;
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    // cell size
+    CELL = Math.min(Math.floor(W / COLS), Math.floor((H * 0.78) / ROWS));
+    GRID_W = CELL * COLS;
+    GRID_H = CELL * ROWS;
+    GRID_X = (W - GRID_W) / 2;
+    GRID_Y = H * 0.13;
+    ORB_R = CELL * 0.38;
+  }
+  resize();
+  window.addEventListener('resize', ()=>{ resize(); });
+
+  // ─── STATE ────────────────────────────────────────────────────────────────
+  let state = 'start';
+  let grid = [];          // grid[row][col] = colorIndex (0-3) or -1 empty
+  let score = 0, best = parseInt(localStorage.getItem('reef_fuse_best')||'0');
+  let tidePx = 0;         // y-position of the waterline in canvas coords (lower = higher tide)
+  let tideSpeed = 0;      // px/sec
+  let tideSpeedMult = 1;
+  let waveOffset = 0;
+  let waveOffset2 = 0;
+  let shakeAmt = 0;
+  let shakeX = 0, shakeY = 0;
+  let particles = [];
+  let floatScores = [];
+  let orbAnims = [];      // { row, col, phase:'drop'|'pop'|'idle', t, fromY }
+  let orbAnimMap = {};    // key: `${r},${c}` -> orbAnims index
+  let hoverCell = {r:-1,c:-1};
+  let hoverGroup = [];
+  let lastTime = 0;
+  let tooSmallTimer = 0;
+  let tooSmallPos = {x:0,y:0};
+  let surgeTimer = 0;
+  let surgeActive = false;
+  let gameOverFloodY = 0; // for death flood animation
+  let gameOverTimer = 0;
+  let hue = 200;
+  let tideEffectPush = 0; // extra upward push in px (decays)
+  let flashCells = [];    // [{r,c,t}] brief red flash for "too small"
+  let comboMult = 1;
+  let comboTimer = 0;
+  let lastGroupSize = 0;
+
+  // ─── GRID HELPERS ─────────────────────────────────────────────────────────
+  function cellCenter(r,c){
+    return {
+      x: GRID_X + c * CELL + CELL/2,
+      y: GRID_Y + r * CELL + CELL/2
+    };
+  }
+
+  function initGrid(){
+    grid = [];
+    for(let r=0;r<ROWS;r++){
+      grid[r]=[];
+      for(let c=0;c<COLS;c++){
+        grid[r][c] = randColor();
+      }
+    }
+    orbAnims = [];
+    orbAnimMap = {};
+  }
+
+  function randColor(avoidIsolated){
+    // simple weighted random: just pick uniform for now
+    return Math.floor(Math.random()*4);
+  }
+
+  // BFS flood fill
+  function getGroup(r,c){
+    const color = grid[r][c];
+    if(color<0) return [];
+    const visited = new Set();
+    const queue = [[r,c]];
+    const group = [];
+    visited.add(r*COLS+c);
+    while(queue.length){
+      const [cr,cc] = queue.shift();
+      group.push({r:cr,c:cc});
+      for(const [dr,dc] of [[-1,0],[1,0],[0,-1],[0,1]]){
+        const nr=cr+dr, nc=cc+dc;
+        if(nr<0||nr>=ROWS||nc<0||nc>=COLS) continue;
+        const k=nr*COLS+nc;
+        if(visited.has(k)) continue;
+        if(grid[nr][nc]===color){ visited.add(k); queue.push([nr,nc]); }
+      }
+    }
+    return group;
+  }
+
+  function applyGravity(){
+    for(let c=0;c<COLS;c++){
+      // collect non-empty from bottom up
+      let stack=[];
+      for(let r=ROWS-1;r>=0;r--){
+        if(grid[r][c]>=0) stack.push(grid[r][c]);
+      }
+      // fill from bottom
+      let si=0;
+      for(let r=ROWS-1;r>=0;r--){
+        if(si<stack.length){ grid[r][c]=stack[si++]; }
+        else { grid[r][c]=-1; }
+      }
+    }
+  }
+
+  function spawnTop(){
+    for(let c=0;c<COLS;c++){
+      for(let r=0;r<ROWS;r++){
+        if(grid[r][c]<0){
+          grid[r][c]=randColor();
+          // animate drop
+          const key=`${r},${c}`;
+          const fromY = GRID_Y + (r-3)*CELL + CELL/2;
+          orbAnims.push({r,c,phase:'drop',t:0,fromY,dur:0.35});
+          orbAnimMap[key]=orbAnims.length-1;
+        }
+      }
+    }
+  }
+
+  // ─── PARTICLES ────────────────────────────────────────────────────────────
+  function spawnParticles(group, colorIdx){
+    const col = COLORS[colorIdx];
+    group.forEach(({r,c})=>{
+      const {x,y} = cellCenter(r,c);
+      const count = 8 + Math.floor(Math.random()*5);
+      for(let i=0;i<count;i++){
+        const angle = Math.random()*Math.PI*2;
+        const speed = 60 + Math.random()*120;
+        const isBubble = Math.random()<0.3;
+        particles.push({
+          x, y,
+          vx: Math.cos(angle)*speed,
+          vy: isBubble ? -Math.random()*90-30 : Math.sin(angle)*speed,
+          r: 2+Math.random()*4,
+          life: 1,
+          decay: 1.5+Math.random(),
+          color: col,
+          bubble: isBubble
+        });
+      }
+    });
+  }
+
+  function updateParticles(dt){
+    for(let i=particles.length-1;i>=0;i--){
+      const p=particles[i];
+      p.x+=p.vx*dt; p.y+=p.vy*dt;
+      if(!p.bubble) p.vy+=120*dt; // gravity
+      p.vx*=0.97; p.vy*=0.97;
+      p.life-=p.decay*dt;
+      if(p.life<=0) particles.splice(i,1);
+    }
+  }
+
+  function drawParticles(){
+    particles.forEach(p=>{
+      ctx.save();
+      ctx.globalAlpha=Math.max(0,p.life)*0.9;
+      ctx.fillStyle=p.color;
+      if(p.bubble){
+        ctx.strokeStyle=p.color;
+        ctx.lineWidth=1.5;
+        ctx.beginPath();
+        ctx.arc(p.x,p.y,p.r*p.life,0,Math.PI*2);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(p.x,p.y,p.r*p.life,0,Math.PI*2);
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+  }
+
+  // ─── FLOATING SCORE ───────────────────────────────────────────────────────
+  function spawnFloatScore(x,y,val){
+    floatScores.push({x,y,val:'+'+val,life:1,vy:-50});
+  }
+  function updateFloatScores(dt){
+    for(let i=floatScores.length-1;i>=0;i--){
+      const f=floatScores[i];
+      f.y+=f.vy*dt; f.life-=1.4*dt;
+      if(f.life<=0) floatScores.splice(i,1);
+    }
+  }
+  function drawFloatScores(){
+    floatScores.forEach(f=>{
+      ctx.save();
+      ctx.globalAlpha=Math.max(0,f.life);
+      ctx.font=`bold ${Math.round(CELL*0.36)}px Arial`;
+      ctx.textAlign='center';
+      ctx.fillStyle='#fff';
+      ctx.shadowColor='rgba(0,212,204,0.8)';
+      ctx.shadowBlur=8;
+      ctx.fillText(f.val,f.x,f.y);
+      ctx.restore();
+    });
+  }
+
+  // ─── SCREEN SHAKE ─────────────────────────────────────────────────────────
+  function triggerShake(amt){
+    shakeAmt=amt;
+  }
+  function updateShake(dt){
+    if(shakeAmt>0){
+      shakeAmt=Math.max(0,shakeAmt-shakeAmt*8*dt);
+      shakeX=(Math.random()-0.5)*shakeAmt;
+      shakeY=(Math.random()-0.5)*shakeAmt;
+    } else { shakeX=0;shakeY=0; }
+  }
+
+  // ─── TIDE ─────────────────────────────────────────────────────────────────
+  function getTideRow(){
+    // tidePx is the y-coordinate of the waterline in canvas space
+    // row 0 is top, row ROWS-1 is bottom
+    return (tidePx - GRID_Y) / CELL;
+  }
+
+  function getSpeedMult(){
+    if(score>=400) return 2.2;
+    if(score>=150) return 1.7;
+    if(score>=50)  return 1.3;
+    return 1.0;
+  }
+
+  function initTide(){
+    // Start below the grid
+    tidePx = GRID_Y + GRID_H + CELL;
+    tideEffectPush = 0;
+  }
+
+  // ─── INPUT ────────────────────────────────────────────────────────────────
+  function getCanvasXY(e){
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = W / rect.width;
+    const scaleY = H / rect.height;
+    const cx = e.clientX !== undefined ? e.clientX : e.touches[0].clientX;
+    const cy = e.clientY !== undefined ? e.clientY : e.touches[0].clientY;
+    return { x:(cx-rect.left)*scaleX, y:(cy-rect.top)*scaleY };
+  }
+
+  function xyToCell(x,y){
+    const c = Math.floor((x-GRID_X)/CELL);
+    const r = Math.floor((y-GRID_Y)/CELL);
+    if(r<0||r>=ROWS||c<0||c>=COLS) return null;
+    return {r,c};
+  }
+
+  canvas.addEventListener('pointermove',e=>{
+    if(state!=='playing') return;
+    const {x,y}=getCanvasXY(e);
+    const cell=xyToCell(x,y);
+    if(cell&&grid[cell.r][cell.c]>=0){
+      hoverCell=cell;
+      hoverGroup=getGroup(cell.r,cell.c);
+    } else {
+      hoverCell={r:-1,c:-1};
+      hoverGroup=[];
+    }
+  });
+
+  canvas.addEventListener('pointerleave',()=>{
+    hoverCell={r:-1,c:-1};
+    hoverGroup=[];
+  });
+
+  canvas.addEventListener('pointerdown',e=>{
+    e.preventDefault();
+    handleTap(getCanvasXY(e));
+  });
+
+  document.addEventListener('keydown',e=>{
+    if(e.code==='Space'||e.code==='Enter'){
+      e.preventDefault();
+      if(state==='start') startGame();
+      else if(state==='gameover') startGame();
+    }
+  });
+
+  function handleTap({x,y}){
+    if(state==='start'){ startGame(); return; }
+    if(state==='gameover'){ startGame(); return; }
+    if(state!=='playing') return;
+
+    const cell=xyToCell(x,y);
+    if(!cell) return;
+    const {r,c}=cell;
+    if(grid[r][c]<0) return;
+
+    const group=getGroup(r,c);
+    if(group.length<2){
+      // too small flash
+      flashCells.push({r,c,t:0.5});
+      tooSmallTimer=1.2;
+      tooSmallPos={x,y};
+      return;
+    }
+
+    const colorIdx=grid[r][c];
+    const sz=group.length;
+
+    // pop animation for group
+    group.forEach(({r:gr,c:gc})=>{
+      const key=`${gr},${gc}`;
+      orbAnims.push({r:gr,c:gc,phase:'pop',t:0,dur:0.18});
+      orbAnimMap[key]=orbAnims.length-1;
+    });
+
+    // Clear after tiny delay (let pop animate)
+    setTimeout(()=>{
+      // particles
+      spawnParticles(group, colorIdx);
+      // clear
+      group.forEach(({r:gr,c:gc})=>{ grid[gr][gc]=-1; });
+      // gravity + spawn
+      applyGravity();
+      spawnTop();
+      // pushback
+      const pushRows = sz * 0.22;
+      tideEffectPush += pushRows * CELL;
+      // score
+      const pts = Math.floor(sz*sz * comboMult);
+      score+=pts;
+      lastGroupSize=sz;
+      // combo
+      comboMult = sz>=6 ? Math.min(comboMult+0.5,4) : comboMult;
+      comboTimer=3;
+      // float score
+      const {x:fx,y:fy}=cellCenter(r,c);
+      spawnFloatScore(fx,fy,pts);
+      // best
+      if(score>best){ best=score; localStorage.setItem('reef_fuse_best',best); }
+      hoverGroup=[];
+    }, 80);
+  }
+
+  // ─── GAME LOOP ────────────────────────────────────────────────────────────
+  function startGame(){
+    state='playing';
+    score=0;
+    particles=[];
+    floatScores=[];
+    orbAnims=[];
+    orbAnimMap={};
+    flashCells=[];
+    tooSmallTimer=0;
+    surgeTimer=0;
+    surgeActive=false;
+    comboMult=1;
+    comboTimer=0;
+    gameOverTimer=0;
+    gameOverFloodY=0;
+    shakeAmt=0;
+    hoverCell={r:-1,c:-1};
+    hoverGroup=[];
+    initGrid();
+    initTide();
+  }
+
+  function gameOver(){
+    state='gameover';
+    triggerShake(18);
+    gameOverFloodY=tidePx;
+    if(score>best){ best=score; localStorage.setItem('reef_fuse_best',best); }
+  }
+
+  function update(ts){
+    const dt=Math.min((ts-lastTime)/1000, 0.05);
+    lastTime=ts;
+
+    updateShake(dt);
+    updateParticles(dt);
+    updateFloatScores(dt);
+    hue=(hue+5*dt)%360;
+    waveOffset+=80*dt;
+    waveOffset2-=55*dt;
+
+    if(state==='playing'){
+      // difficulty
+      tideSpeedMult = getSpeedMult();
+      const BASE_SPEED = CELL / 8; // 1 row per 8 sec base
+      tideSpeed = BASE_SPEED * tideSpeedMult;
+
+      // surge
+      if(score>=400){
+        surgeTimer+=dt;
+        if(surgeTimer>=15){
+          surgeTimer=0;
+          tideEffectPush-=CELL*0.5; // sudden push up (harder)
+        }
+      }
+
+      // combo decay
+      if(comboTimer>0){
+        comboTimer-=dt;
+        if(comboTimer<=0){ comboMult=1; }
+      }
+
+      // tide push decay
+      if(tideEffectPush>0){
+        tideEffectPush=Math.max(0,tideEffectPush - tideEffectPush*2.5*dt);
+      }
+
+      // move tide
+      tidePx -= tideSpeed*dt;
+      tidePx += tideEffectPush>0 ? 0 : 0; // pushback applied as offset
+      // Apply pushback
+      const effectiveTide = tidePx + tideEffectPush;
+
+      // flash cells decay
+      for(let i=flashCells.length-1;i>=0;i--){
+        flashCells[i].t-=dt;
+        if(flashCells[i].t<=0) flashCells.splice(i,1);
+      }
+      if(tooSmallTimer>0) tooSmallTimer-=dt;
+
+      // orb animations
+      for(let i=orbAnims.length-1;i>=0;i--){
+        const oa=orbAnims[i];
+        oa.t+=dt;
+        if(oa.t>=oa.dur){ orbAnims.splice(i,1); }
+      }
+
+      // check game over: effectiveTide reaches top of grid
+      if(effectiveTide <= GRID_Y){
+        gameOver();
+      }
+    }
+
+    if(state==='gameover'){
+      gameOverTimer+=dt;
+      // flood animation: tide rises to cover everything
+      if(gameOverFloodY > GRID_Y-10){
+        gameOverFloodY -= CELL*4*dt;
+      }
+      updateShake(dt);
+    }
+
+    draw(ts, dt);
+    requestAnimationFrame(update);
+  }
+
+  // ─── DRAW ─────────────────────────────────────────────────────────────────
+  function draw(ts, dt){
+    ctx.save();
+    ctx.translate(shakeX,shakeY);
+
+    // Background gradient
+    const bg = ctx.createLinearGradient(0,0,0,H);
+    bg.addColorStop(0,BG_TOP); bg.addColorStop(1,BG_BOT);
+    ctx.fillStyle=bg;
+    ctx.fillRect(-10,-10,W+20,H+20);
+
+    if(state==='start'){
+      drawStartScreen(ts);
+    } else if(state==='playing'){
+      drawGame(ts);
+    } else if(state==='gameover'){
+      drawGameOverScreen(ts);
+    }
+
+    ctx.restore();
+  }
+
+  // ─── ORB ANIMATION HELPERS ────────────────────────────────────────────────
+  function getOrbScale(r,c,phase){
+    const key=`${r},${c}`;
+    const idx=orbAnimMap[key];
+    let anim = null;
+    for(let i=0;i<orbAnims.length;i++){
+      if(orbAnims[i].r===r&&orbAnims[i].c===c){ anim=orbAnims[i]; break; }
+    }
+    if(!anim) return 1.0;
+    const prog = Math.min(1,anim.t/anim.dur);
+    if(anim.phase==='pop'){
+      // scale 1→1.4→0
+      if(prog<0.5) return 1+0.8*(prog*2);
+      else return 1.4*(1-(prog-0.5)*2);
+    }
+    if(anim.phase==='drop'){
+      // ease in from above
+      const ease=1-Math.pow(1-prog,3);
+      return 0.6+0.4*ease;
+    }
+    return 1;
+  }
+
+  function getOrbOffsetY(r,c){
+    for(let i=0;i<orbAnims.length;i++){
+      const anim=orbAnims[i];
+      if(anim.r===r&&anim.c===c&&anim.phase==='drop'){
+        const prog=Math.min(1,anim.t/anim.dur);
+        const ease=1-Math.pow(1-prog,3);
+        const startY=anim.fromY || (GRID_Y-CELL*2+CELL/2);
+        const endY=GRID_Y+r*CELL+CELL/2;
+        return startY+(endY-startY)*ease - endY;
+      }
+    }
+    return 0;
+  }
+
+  function isInHoverGroup(r,c){
+    return hoverGroup.some(g=>g.r===r&&g.c===c);
+  }
+  function isFlashing(r,c){
+    return flashCells.some(f=>f.r===r&&f.c===c);
+  }
+
+  // ─── DRAW ORB ─────────────────────────────────────────────────────────────
+  function drawOrb(r,c,colorIdx,alpha,scale,offsetY){
+    const {x,y}=cellCenter(r,c);
+    const oy=y+(offsetY||0);
+    const breathe=1+0.05*Math.sin(Date.now()/1000*Math.PI + r*0.7+c*1.1);
+    const s=(scale||1)*breathe;
+    const rad=ORB_R*s;
+
+    ctx.save();
+    ctx.globalAlpha=(alpha||1);
+    // glow
+    const glow=ctx.createRadialGradient(x,oy,0,x,oy,rad*1.8);
+    glow.addColorStop(0,COLOR_GLOW[colorIdx]);
+    glow.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle=glow;
+    ctx.beginPath();
+    ctx.arc(x,oy,rad*1.8,0,Math.PI*2);
+    ctx.fill();
+
+    // orb gradient
+    const gr=ctx.createRadialGradient(x-rad*0.3,oy-rad*0.3,rad*0.1,x,oy,rad);
+    gr.addColorStop(0,'rgba(255,255,255,0.5)');
+    gr.addColorStop(0.4,COLORS[colorIdx]);
+    gr.addColorStop(1,COLORS[colorIdx]+'99');
+    ctx.fillStyle=gr;
+    ctx.beginPath();
+    ctx.arc(x,oy,rad,0,Math.PI*2);
+    ctx.fill();
+
+    // highlight
+    ctx.fillStyle='rgba(255,255,255,0.25)';
+    ctx.beginPath();
+    ctx.arc(x-rad*0.28,oy-rad*0.28,rad*0.3,0,Math.PI*2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // ─── DRAW WAVE ────────────────────────────────────────────────────────────
+  function drawWave(tideY, alpha){
+    ctx.save();
+    ctx.globalAlpha=(alpha||1);
+
+    // Clip to below tideY
+    ctx.beginPath();
+    ctx.moveTo(-10,tideY);
+    ctx.lineTo(W+10,tideY);
+    ctx.lineTo(W+10,H+10);
+    ctx.lineTo(-10,H+10);
+    ctx.closePath();
+    ctx.clip();
+
+    // Water body gradient
+    const wg=ctx.createLinearGradient(0,tideY,0,H);
+    wg.addColorStop(0,'rgba(0,120,180,0.55)');
+    wg.addColorStop(0.4,'rgba(0,80,140,0.45)');
+    wg.addColorStop(1,'rgba(0,40,100,0.60)');
+    ctx.fillStyle=wg;
+    ctx.fillRect(-10,tideY,W+20,H+20);
+
+    ctx.restore();
+
+    // Wave crest (two overlapping sines)
+    ctx.save();
+    ctx.globalAlpha=(alpha||1);
+    // Wave 1
+    ctx.beginPath();
+    ctx.moveTo(-10,tideY);
+    for(let px=0;px<=W+10;px+=3){
+      const wy=tideY+Math.sin((px+waveOffset)*0.04)*7+Math.sin((px+waveOffset*0.7)*0.07)*4;
+      ctx.lineTo(px,wy);
+    }
+    ctx.lineTo(W+10,H+10);
+    ctx.lineTo(-10,H+10);
+    ctx.closePath();
+    const wg2=ctx.createLinearGradient(0,tideY,0,tideY+40);
+    wg2.addColorStop(0,'rgba(0,200,230,0.35)');
+    wg2.addColorStop(1,'rgba(0,100,180,0.0)');
+    ctx.fillStyle=wg2;
+    ctx.fill();
+
+    // Foam crest line
+    ctx.beginPath();
+    ctx.moveTo(-10,tideY);
+    for(let px=0;px<=W+10;px+=2){
+      const wy=tideY+Math.sin((px+waveOffset)*0.04)*7+Math.sin((px+waveOffset2)*0.08)*3;
+      ctx.lineTo(px,wy);
+    }
+    ctx.strokeStyle='rgba(255,255,255,0.7)';
+    ctx.lineWidth=2.5;
+    ctx.shadowColor='rgba(0,220,255,0.8)';
+    ctx.shadowBlur=8;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // ─── DRAW GRID ────────────────────────────────────────────────────────────
+  function drawGrid(ts){
+    const effectiveTide = tidePx + tideEffectPush;
+
+    // Cell backgrounds
+    for(let r=0;r<ROWS;r++){
+      for(let c=0;c<COLS;c++){
+        const {x,y}=cellCenter(r,c);
+        ctx.fillStyle='rgba(255,255,255,0.04)';
+        ctx.beginPath();
+        ctx.roundRect(GRID_X+c*CELL+2,GRID_Y+r*CELL+2,CELL-4,CELL-4,8);
+        ctx.fill();
+      }
+    }
+
+    // Hover group highlight
+    if(hoverGroup.length>=2){
+      hoverGroup.forEach(({r,c})=>{
+        const {x,y}=cellCenter(r,c);
+        ctx.fillStyle='rgba(255,255,255,0.12)';
+        ctx.beginPath();
+        ctx.roundRect(GRID_X+c*CELL+2,GRID_Y+r*CELL+2,CELL-4,CELL-4,8);
+        ctx.fill();
+      });
+    }
+
+    // Orbs
+    for(let r=0;r<ROWS;r++){
+      for(let c=0;c<COLS;c++){
+        const colorIdx=grid[r][c];
+        if(colorIdx<0) continue;
+
+        const orbY=GRID_Y+r*CELL+CELL/2;
+        // fade if submerged
+        const submerge=(effectiveTide-orbY)/CELL;
+        let alpha=1;
+        if(submerge>0) alpha=Math.max(0,1-submerge*0.7);
+
+        let scale=1;
+        for(let i=0;i<orbAnims.length;i++){
+          if(orbAnims[i].r===r&&orbAnims[i].c===c){
+            const anim=orbAnims[i];
+            const prog=Math.min(1,anim.t/anim.dur);
+            if(anim.phase==='pop'){
+              if(prog<0.5) scale=1+0.8*(prog*2);
+              else scale=Math.max(0,1.4*(1-(prog-0.5)*2));
+            } else if(anim.phase==='drop'){
+              scale=0.7+0.3*Math.min(1,anim.t/anim.dur);
+            }
+            break;
+          }
+        }
+
+        const offsetY=getOrbOffsetY(r,c);
+
+        // flash red overlay
+        const flash=flashCells.find(f=>f.r===r&&f.c===c);
+        if(flash){
+          ctx.save();
+          ctx.globalAlpha=flash.t*0.6;
+          ctx.fillStyle='#FF0000';
+          const {x,y}=cellCenter(r,c);
+          ctx.beginPath();
+          ctx.arc(x,y,ORB_R+4,0,Math.PI*2);
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // hover brightness
+        const inHover=isInHoverGroup(r,c);
+        drawOrb(r,c,colorIdx,alpha*(inHover?1:0.9),scale*(inHover?1.08:1),offsetY);
+      }
+    }
+
+    // Hover tooltip: group size
+    if(hoverGroup.length>=2&&hoverCell.r>=0){
+      const {x,y}=cellCenter(hoverCell.r,hoverCell.c);
+      const sz=hoverGroup.length;
+      const pts=Math.floor(sz*sz*comboMult);
+      ctx.save();
+      ctx.font=`bold ${Math.round(CELL*0.3)}px Arial`;
+      ctx.textAlign='center';
+      const label=`×${sz}  +${pts}`;
+      const tw=ctx.measureText(label).width+12;
+      const tx=Math.max(tw/2+4,Math.min(W-tw/2-4,x));
+      const ty=Math.max(24,y-ORB_R*1.5-8);
+      ctx.fillStyle='rgba(0,0,0,0.7)';
+      ctx.beginPath();
+      ctx.roundRect(tx-tw/2,ty-18,tw,24,6);
+      ctx.fill();
+      ctx.fillStyle='#fff';
+      ctx.fillText(label,tx,ty);
+      ctx.restore();
+    }
+  }
+
+  // ─── DRAW HUD ─────────────────────────────────────────────────────────────
+  function drawHUD(){
+    // Score
+    ctx.save();
+    ctx.textAlign='center';
+    ctx.font=`bold ${Math.round(H*0.055)}px Arial`;
+    ctx.fillStyle='#fff';
+    ctx.shadowColor='rgba(0,212,204,0.6)';
+    ctx.shadowBlur=12;
+    ctx.fillText(score, W/2, H*0.075);
+    ctx.font=`${Math.round(H*0.028)}px Arial`;
+    ctx.fillStyle='rgba(255,255,255,0.55)';
+    ctx.shadowBlur=0;
+    ctx.fillText('BEST '+best, W/2, H*0.105);
+
+    // Tide speed
+    ctx.textAlign='left';
+    ctx.font=`${Math.round(H*0.025)}px Arial`;
+    ctx.fillStyle='rgba(0,212,204,0.8)';
+    const mult=getSpeedMult();
+    ctx.fillText(`≈ ×${mult.toFixed(1)}`, GRID_X+4, GRID_Y-8);
+
+    // Combo
+    if(comboMult>1&&comboTimer>0){
+      ctx.textAlign='right';
+      ctx.font=`bold ${Math.round(H*0.03)}px Arial`;
+      ctx.fillStyle='#FFD700';
+      ctx.shadowColor='#FFD700';
+      ctx.shadowBlur=8;
+      ctx.fillText(`COMBO ×${comboMult.toFixed(1)}`, GRID_X+GRID_W-4, GRID_Y-8);
+    }
+
+    ctx.restore();
+
+    // Too small indicator
+    if(tooSmallTimer>0){
+      ctx.save();
+      ctx.globalAlpha=Math.min(1,tooSmallTimer);
+      ctx.textAlign='center';
+      ctx.font=`bold ${Math.round(CELL*0.32)}px Arial`;
+      ctx.fillStyle='#FF4E6A';
+      ctx.shadowColor='rgba(255,78,106,0.8)';
+      ctx.shadowBlur=10;
+      ctx.fillText('Too small!', tooSmallPos.x, tooSmallPos.y-ORB_R*2);
+      ctx.restore();
+    }
+  }
+
+  // ─── DRAW GAME ────────────────────────────────────────────────────────────
+  function drawGame(ts){
+    const effectiveTide = tidePx + tideEffectPush;
+
+    drawGrid(ts);
+    drawWave(effectiveTide, 1);
+    drawParticles();
+    drawFloatScores();
+    drawHUD();
+
+    // Danger flash when tide is close (within 2 rows)
+    const tideRow=(effectiveTide-GRID_Y)/CELL;
+    if(tideRow<2&&tideRow>-1){
+      const danger=Math.max(0,(2-tideRow)/2);
+      ctx.save();
+      ctx.globalAlpha=danger*0.15*Math.abs(Math.sin(Date.now()*0.008));
+      ctx.fillStyle='#FF4E6A';
+      ctx.fillRect(0,0,W,H);
+      ctx.restore();
+    }
+  }
+
+  // ─── START SCREEN ─────────────────────────────────────────────────────────
+  function drawStartScreen(ts){
+    // Draw idle grid preview
+    for(let r=0;r<ROWS;r++){
+      for(let c=0;c<COLS;c++){
+        const colorIdx=grid[r][c];
+        if(colorIdx>=0) drawOrb(r,c,colorIdx,0.6,1,0);
+      }
+    }
+    drawWave(GRID_Y+GRID_H*0.72, 0.7);
+
+    // Title backdrop
+    const cy=H*0.28;
+    ctx.save();
+    ctx.fillStyle='rgba(10,14,42,0.82)';
+    ctx.beginPath();
+    ctx.roundRect(W*0.08,cy-H*0.12,W*0.84,H*0.22,16);
+    ctx.fill();
+
+    // Title gradient text
+    const grad=ctx.createLinearGradient(W*0.15,0,W*0.85,0);
+    grad.addColorStop(0,'#00D4CC');
+    grad.addColorStop(0.5,'#FF4E6A');
+    grad.addColorStop(1,'#B44FFF');
+    ctx.font=`bold ${Math.round(H*0.09)}px Arial`;
+    ctx.textAlign='center';
+    ctx.fillStyle=grad;
+    ctx.shadowColor='rgba(0,212,204,0.5)';
+    ctx.shadowBlur=20;
+    ctx.fillText('REEF FUSE',W/2,cy);
+
+    ctx.font=`${Math.round(H*0.028)}px Arial`;
+    ctx.fillStyle='rgba(255,255,255,0.7)';
+    ctx.shadowBlur=0;
+    ctx.fillText('Clear coral before the tide rises',W/2,cy+H*0.045);
+
+    ctx.restore();
+
+    if(best>0){
+      ctx.save();
+      ctx.textAlign='center';
+      ctx.font=`${Math.round(H*0.027)}px Arial`;
+      ctx.fillStyle='rgba(255,215,0,0.85)';
+      ctx.fillText('BEST: '+best, W/2, H*0.45);
+      ctx.restore();
+    }
+
+    // Tap to start
+    const pulse=0.7+0.3*Math.sin(ts*0.003);
+    ctx.save();
+    ctx.globalAlpha=pulse;
+    ctx.textAlign='center';
+    ctx.font=`bold ${Math.round(H*0.038)}px Arial`;
+    ctx.fillStyle='#fff';
+    ctx.shadowColor='rgba(0,212,204,0.9)';
+    ctx.shadowBlur=15;
+    ctx.fillText('TAP TO START',W/2,H*0.82);
+    ctx.restore();
+  }
+
+  // ─── GAME OVER SCREEN ─────────────────────────────────────────────────────
+  function drawGameOverScreen(ts){
+    // Draw flooded grid
+    for(let r=0;r<ROWS;r++){
+      for(let c=0;c<COLS;c++){
+        const colorIdx=grid[r][c];
+        if(colorIdx>=0) drawOrb(r,c,colorIdx,0.35,1,0);
+      }
+    }
+
+    // Flood wave rising
+    const floodY=gameOverFloodY;
+    drawWave(floodY,0.9);
+
+    // overlay
+    ctx.save();
+    ctx.fillStyle='rgba(5,8,20,0.72)';
+    ctx.fillRect(0,0,W,H);
+
+    // Panel
+    ctx.fillStyle='rgba(10,14,42,0.92)';
+    ctx.beginPath();
+    ctx.roundRect(W*0.1,H*0.28,W*0.8,H*0.38,18);
+    ctx.fill();
+    ctx.strokeStyle='rgba(0,212,204,0.4)';
+    ctx.lineWidth=1.5;
+    ctx.stroke();
+
+    ctx.textAlign='center';
+    ctx.font=`bold ${Math.round(H*0.045)}px Arial`;
+    ctx.fillStyle='#FF4E6A';
+    ctx.shadowColor='rgba(255,78,106,0.7)';
+    ctx.shadowBlur=14;
+    ctx.fillText('TIDE REACHED TOP',W/2,H*0.38);
+
+    ctx.font=`bold ${Math.round(H*0.07)}px Arial`;
+    ctx.fillStyle='#fff';
+    ctx.shadowColor='rgba(0,212,204,0.6)';
+    ctx.shadowBlur=12;
+    ctx.fillText(score,W/2,H*0.47);
+
+    ctx.font=`${Math.round(H*0.028)}px Arial`;
+    ctx.fillStyle='rgba(255,215,0,0.85)';
+    ctx.shadowBlur=0;
+    ctx.fillText('BEST: '+best,W/2,H*0.545);
+
+    ctx.restore();
+
+    // Tap to retry
+    const pulse=0.65+0.35*Math.sin(ts*0.004);
+    ctx.save();
+    ctx.globalAlpha=Math.min(1,gameOverTimer*2)*pulse;
+    ctx.textAlign='center';
+    ctx.font=`bold ${Math.round(H*0.038)}px Arial`;
+    ctx.fillStyle='#fff';
+    ctx.shadowColor='rgba(0,212,204,0.9)';
+    ctx.shadowBlur=15;
+    ctx.fillText('TAP TO RETRY',W/2,H*0.82);
+    ctx.restore();
+
+    drawParticles();
+    drawFloatScores();
+  }
+
+  // ─── BOOTSTRAP ────────────────────────────────────────────────────────────
+  initGrid();
+  initTide();
+  // Pre-init tide for start screen
+  tidePx = GRID_Y + GRID_H*0.72;
+
+  lastTime = performance.now();
+  requestAnimationFrame(update);
+})();
+</script>
+</body>
+</html>
